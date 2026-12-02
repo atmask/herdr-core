@@ -145,7 +145,12 @@ fn a_typing_viewer_hears_the_size_another_viewer_sets_but_not_its_own() {
     // A phone attaches, smaller: the terminal follows it, and the desk is told and repainted.
     let phone = Arc::new(Conn::default());
     let on_phone = core.attach(&phone, id, request((50, 20))).unwrap();
-    assert_eq!({ let st = core.lock(); let t = &st.reg.terminals[&id]; (t.cols, t.rows) }, (50, 20));
+    let size_of = |id: u32| {
+        let st = core.lock();
+        let t = &st.reg.terminals[&id];
+        (t.cols, t.rows)
+    };
+    assert_eq!(size_of(id), (50, 20));
     core.prepare_repaints(&desk);
     desk.with(|out| {
         let frame = out.next_frame().unwrap();
@@ -165,7 +170,7 @@ fn a_typing_viewer_hears_the_size_another_viewer_sets_but_not_its_own() {
     });
     // Typing at the desk takes the size back; the phone hears that.
     core.viewer_input(&desk, at_desk, b"x", false);
-    assert_eq!({ let st = core.lock(); let t = &st.reg.terminals[&id]; (t.cols, t.rows) }, (169, 40));
+    assert_eq!(size_of(id), (169, 40));
     core.prepare_repaints(&phone);
     phone.with(|out| {
         let frame = out.next_frame().unwrap();

@@ -2514,12 +2514,12 @@
           }
         },
         {
-          "description": "The viewer understands core-to-viewer RESIZE before replacement paints: an observer for every size change, a typing viewer when another viewer set the size.",
+          "description": "The viewer understands core-to-viewer RESIZE before replacement paints:\nan observer for every size change, a typing viewer when another viewer\nset the size.",
           "name": "resize_notifications",
           "required": false,
           "schema": {
             "default": false,
-            "description": "The viewer understands core-to-viewer RESIZE before replacement paints: an observer for every size change, a typing viewer when another viewer set the size.",
+            "description": "The viewer understands core-to-viewer RESIZE before replacement paints:\nan observer for every size change, a typing viewer when another viewer\nset the size.",
             "type": "boolean"
           }
         },

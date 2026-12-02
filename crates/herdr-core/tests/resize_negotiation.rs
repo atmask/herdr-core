@@ -29,7 +29,8 @@ fn attach_confirms_size_notifications_locally_and_through_two_relays() {
                     "observe": observe, "resize_notifications": requested
                 }),
             );
-            let enabled = observe && requested;
+            // A typing viewer that asked is told too (of sizes other viewers set).
+            let enabled = requested;
             assert_eq!(reply["result"]["resize_notifications"], enabled, "{reply}");
             if enabled {
                 let channel = reply["result"]["channel"].as_u64().unwrap() as u32;

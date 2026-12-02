@@ -192,7 +192,7 @@ fn a_typing_viewer_hears_the_size_another_viewer_sets_but_not_its_own() {
     core.prepare_repaints(&phone);
     phone.with(|out| {
         while let Some(frame) = out.next_frame() {
-            if frame[4] == wire::RESIZE && &frame[wire::HEADER..] == [169, 0, 40, 0] {
+            if frame[4] == wire::RESIZE && frame[wire::HEADER..] == [169, 0, 40, 0] {
                 assert_eq!(out.next_frame().unwrap()[4], wire::DATA);
                 return;
             }

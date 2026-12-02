@@ -65,7 +65,7 @@ jobs:
         if: env.IS_TAG == 'true'
         run: |
           want="v$(sed -n 's/^version = "\(.*\)"/\1/p' crates/herdr-core/Cargo.toml | head -1)"
-          [ "$want" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME but Cargo.toml says $want"; exit 1; }
+          [ "$want" = "${GITHUB_REF_NAME%%-kestry*}" ] || { echo "tag $GITHUB_REF_NAME but Cargo.toml says $want"; exit 1; }
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }} -p herdr-core
       - name: Assemble macOS bundle
@@ -77,10 +77,7 @@ jobs:
           APPLE_CERTIFICATE_P12: ${{ github.event_name == 'push' && github.ref_type == 'tag' && secrets.APPLE_CERTIFICATE_P12 || '' }}
           APPLE_CERTIFICATE_PASSWORD: ${{ github.event_name == 'push' && github.ref_type == 'tag' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
         run: |
-          if [ "$IS_TAG" = true ] && [ "${{ github.event_name }}" = push ]; then
-            : "${APPLE_CERTIFICATE_P12:?missing release certificate}"
-            : "${APPLE_CERTIFICATE_PASSWORD:?missing release certificate password}"
-          fi
+          # A fork without Apple credentials releases ad-hoc signed bundles.
           scripts/mac-sign 'target/${{ matrix.target }}/release/Herdr Core.app'
           scripts/mac-sign 'target/${{ matrix.target }}/release/herdr-core'
       - name: Notarize macOS bundle and standalone executable
@@ -90,6 +87,8 @@ jobs:
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
         run: |
+          # A fork without Apple credentials ships ad-hoc signed, not notarized.
+          if [ -z "$APPLE_API_KEY" ]; then echo "no notary API key: skipping notarization"; exit 0; fi
           bash scripts/mac-notarize 'target/${{ matrix.target }}/release/Herdr Core.app'
           bash scripts/mac-notarize 'target/${{ matrix.target }}/release/herdr-core'
       - name: Pack
@@ -228,3 +227,32 @@ jobs:
           s3 dist/manifest.json "s3://$BUCKET/core/latest.json" --cache-control "no-cache" --content-type application/json
           s3 distribution/install.sh "s3://$BUCKET/core/install.sh" --cache-control "no-cache" --content-type text/x-shellscript
           s3 distribution/install.ps1 "s3://$BUCKET/core/install.ps1" --cache-control "no-cache" --content-type text/plain
+
+  # Kestry's fork: the same tarballs as a GitHub release on this repository,
+  # with their checksums, for nix/herdr-core.nix and scripts/app to pin.
+  github-release:
+    needs: [build, sign-windows]
+    # A tag's push, or the workflow run by hand on a tag (a fork's tag push
+    # may start nothing).
+    if: >-
+      !cancelled() && needs.build.result == 'success' && needs.sign-windows.result != 'failure'
+      && github.ref_type == 'tag' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum herdr-core-*.tar.gz herdr-core-*.zip > SHA256SUMS
+          cat SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" \
+            --notes "herdr-core ${GITHUB_REF_NAME%%-kestry*} with Kestry's patches: see the commits since that upstream tag." \
+            herdr-core-*.tar.gz herdr-core-*.zip SHA256SUMS

@@ -4,7 +4,9 @@ set -eu
 bin=${1:?usage: mac-bundle herdr-core output.app}
 app=${2:?usage: mac-bundle herdr-core output.app}
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-version=$("$bin" --version)
+# The binary says its version; built for another CPU than this one (an
+# arm64 build on an Intel runner), it can't run, and Cargo.toml says.
+version=$("$bin" --version 2>/dev/null) || version="hc $(sed -n 's/^version = "\(.*\)"/\1/p' "$root/crates/herdr-core/Cargo.toml" | head -1)"
 version=${version#hc }
 mkdir -p "$app/Contents/MacOS"
 cp "$bin" "$app/Contents/MacOS/herdr-core"

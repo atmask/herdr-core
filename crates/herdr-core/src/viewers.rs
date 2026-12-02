@@ -86,7 +86,7 @@ impl Core {
             conn: conn.clone(),
             channel,
             observe: req.observe,
-            resize_notifications: req.observe && req.resize_notifications,
+            resize_notifications: req.resize_notifications,
             repaint_pending: false,
             size: req.size,
             active_at: (!req.resumed).then(Instant::now),
@@ -101,7 +101,7 @@ impl Core {
         st.viewers.get_mut(&id).unwrap().last_mut().unwrap().repaint_pending = false;
         conn.with(|out| {
             out.open_paused(channel);
-            if req.observe && req.resize_notifications {
+            if req.resize_notifications {
                 let t = &st.reg.terminals[&id];
                 let size = [t.cols.to_le_bytes(), t.rows.to_le_bytes()].concat();
                 out.resize(channel, &size);
@@ -392,6 +392,8 @@ impl Core {
         let leader = st.viewers.get(&id).and_then(|vs| vs.iter().filter(|v| !v.observe).max_by_key(|v| v.active_at));
         let (cols, rows) = leader.map_or_else(|| self.headless(), |v| v.size);
         let display = leader.map(|v| v.display.clone());
+        // The viewer whose size this is already knows it: no RESIZE or repaint for it.
+        let leader_key = leader.map(|v| (Arc::as_ptr(&v.conn), v.channel));
         if !st.screens.contains_key(&id) {
             return;
         }
@@ -407,7 +409,8 @@ impl Core {
             link.send(&proto::json_frame(proto::RESIZE, id, &proto::Size { cols, rows }));
         }
         let size = [cols.to_le_bytes(), rows.to_le_bytes()].concat();
-        for v in st.viewers.get_mut(&id).into_iter().flatten().filter(|v| v.resize_notifications) {
+        let told = |v: &Viewer| v.resize_notifications && Some((Arc::as_ptr(&v.conn), v.channel)) != leader_key;
+        for v in st.viewers.get_mut(&id).into_iter().flatten().filter(|v| told(v)) {
             v.repaint_pending = true;
             v.conn.repaints.store(true, Ordering::SeqCst);
             v.conn.with(|out| out.resize(v.channel, &size));

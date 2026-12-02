@@ -83,8 +83,12 @@ sending kind 6; absent/false means send DATA (legacy activity behavior). Old cor
 ignore unknown local frame kinds, so sending kind 6 without negotiation loses input.
 Relays preserve the tag and close a previously capable stream if support is lost
 on reconnect; attach again to negotiate the fallback. Untagged DATA is unchanged.
-Observers may opt in with `resize_notifications: true` on `terminal.attach`:
-the client must apply incoming RESIZE before consuming subsequent DATA.
+Viewers may opt in with `resize_notifications: true` on `terminal.attach`:
+the client must apply incoming RESIZE before consuming subsequent DATA. An
+observer hears every size change; a typing viewer hears the changes other
+viewers make (the terminal follows its most recently active typing viewer), so
+two typing viewers of different sizes stay consistent instead of one drawing a
+grid the program isn't using.
 The reply confirms `resize_notifications: true` only when every core on the path
 supports it. False or an absent field means the client must track size through
 size events instead; no replacement paints are injected for this request.

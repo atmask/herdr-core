@@ -93,6 +93,98 @@ fn resize_drags_serialize_nothing_without_observers_and_only_latest_when_stalled
 }
 
 #[test]
+fn a_typing_viewer_hears_the_size_another_viewer_sets_but_not_its_own() {
+    let root = crate::test_tmp().join(format!("hc-typing-resize-{}", crate::platform::random_hex()));
+    let paths = crate::paths::Paths {
+        socket: root.join("core.sock"),
+        holder_socket: root.join("holder.sock"),
+        state: root.clone(),
+        config: root.join("config.toml"),
+    };
+    paths.create_dirs().unwrap();
+    let core = Core::start(paths, crate::api::CoreInfo { id: "test".into(), name: "test".into() }).unwrap();
+    let id = {
+        let mut st = core.lock();
+        let id = st
+            .reg
+            .create(
+                crate::terminals::NewTerminal { argv: vec!["sh".into()], cols: 80, rows: 24, ..Default::default() },
+                0,
+            )
+            .unwrap();
+        st.screens.insert(id, ghostty_vt::Terminal::new(80, 24, 1 << 20));
+        id
+    };
+    let request = |size| AttachRequest {
+        observe: false,
+        resize_notifications: true,
+        history: 0,
+        size,
+        display: Display::default(),
+        resumed: false,
+    };
+    let desk = Arc::new(Conn::default());
+    let at_desk = core.attach(&desk, id, request((160, 40))).unwrap();
+    desk.with(|out| {
+        out.resume(at_desk);
+        // Its own size on attach, then the first paint.
+        let frame = out.next_frame().unwrap();
+        assert_eq!(frame[4], wire::RESIZE);
+        assert_eq!(&frame[wire::HEADER..], &[160, 0, 40, 0]);
+        assert_eq!(out.next_frame().unwrap()[4], wire::DATA);
+        assert!(out.next_frame().is_none());
+    });
+    // The desk's own drags tell it nothing and paint nothing.
+    PAINTS.set(0);
+    for cols in 161..170 {
+        core.viewer_resize(&desk, at_desk, cols, 40);
+        core.prepare_repaints(&desk);
+    }
+    assert_eq!(PAINTS.get(), 0, "a viewer's own resizes don't repaint it");
+    desk.with(|out| assert!(out.next_frame().is_none(), "no RESIZE for a size the viewer set itself"));
+    // A phone attaches, smaller: the terminal follows it, and the desk is told and repainted.
+    let phone = Arc::new(Conn::default());
+    let on_phone = core.attach(&phone, id, request((50, 20))).unwrap();
+    let size_of = |id: u32| {
+        let st = core.lock();
+        let t = &st.reg.terminals[&id];
+        (t.cols, t.rows)
+    };
+    assert_eq!(size_of(id), (50, 20));
+    core.prepare_repaints(&desk);
+    desk.with(|out| {
+        let frame = out.next_frame().unwrap();
+        assert_eq!(frame[4], wire::RESIZE);
+        assert_eq!(&frame[wire::HEADER..], &[50, 0, 20, 0]);
+        let frame = out.next_frame().unwrap();
+        assert_eq!(frame[4], wire::DATA);
+        assert_eq!(frame[wire::HEADER], 0x18, "a repaint for the new grid");
+    });
+    phone.with(|out| {
+        out.resume(on_phone);
+        let frame = out.next_frame().unwrap();
+        assert_eq!(frame[4], wire::RESIZE, "the phone's attach reply carries its own size");
+        assert_eq!(&frame[wire::HEADER..], &[50, 0, 20, 0]);
+        assert_eq!(out.next_frame().unwrap()[4], wire::DATA);
+        assert!(out.next_frame().is_none(), "nothing more for the viewer whose size it is");
+    });
+    // Typing at the desk takes the size back; the phone hears that.
+    core.viewer_input(&desk, at_desk, b"x", false);
+    assert_eq!(size_of(id), (169, 40));
+    core.prepare_repaints(&phone);
+    phone.with(|out| {
+        let frame = out.next_frame().unwrap();
+        assert_eq!(frame[4], wire::RESIZE);
+        assert_eq!(&frame[wire::HEADER..], &[169, 0, 40, 0]);
+        assert_eq!(out.next_frame().unwrap()[4], wire::DATA);
+    });
+    core.prepare_repaints(&desk);
+    desk.with(|out| assert!(out.next_frame().is_none(), "the desk set that size: nothing to tell it"));
+    drop(core);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn a_writer_with_no_repaint_waiting_does_not_wait_for_the_state_lock() {
     let root = crate::test_tmp().join(format!("hc-repaint-lock-{}", crate::platform::random_hex()));
     let paths = crate::paths::Paths {

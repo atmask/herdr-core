@@ -95,7 +95,7 @@ impl Core {
             answers: Default::default(),
         });
         if !req.observe {
-            self.apply_size(&mut st, id);
+            self.apply_size(&mut st, id, Some((Arc::as_ptr(conn), channel)));
         }
         let paint = first_paint(&st, id, req.history);
         st.viewers.get_mut(&id).unwrap().last_mut().unwrap().repaint_pending = false;
@@ -294,7 +294,7 @@ impl Core {
             return None;
         }
         v.active_at = Some(Instant::now());
-        self.apply_size(st, id);
+        self.apply_size(st, id, Some((Arc::as_ptr(conn), channel)));
         Some(id)
     }
 
@@ -382,18 +382,20 @@ impl Core {
         }
         st.viewers.retain(|_, vs| !vs.is_empty());
         for id in touched {
-            self.apply_size(&mut st, id);
+            self.apply_size(&mut st, id, None);
         }
     }
 
     /// The most recently active typing viewer sets size and display facts;
     /// with none, the terminal runs headless.
-    fn apply_size(&self, st: &mut State, id: u32) {
+    /// `by`: the viewer whose attach, input, focus or resize this is, which
+    /// knows the size it set and isn't told of it; none for a detach, after
+    /// which the viewer the terminal falls back to is told it's at its own
+    /// size again.
+    fn apply_size(&self, st: &mut State, id: u32, by: Option<(*const Conn, u32)>) {
         let leader = st.viewers.get(&id).and_then(|vs| vs.iter().filter(|v| !v.observe).max_by_key(|v| v.active_at));
         let (cols, rows) = leader.map_or_else(|| self.headless(), |v| v.size);
         let display = leader.map(|v| v.display.clone());
-        // The viewer whose size this is already knows it: no RESIZE or repaint for it.
-        let leader_key = leader.map(|v| (Arc::as_ptr(&v.conn), v.channel));
         if !st.screens.contains_key(&id) {
             return;
         }
@@ -409,7 +411,7 @@ impl Core {
             link.send(&proto::json_frame(proto::RESIZE, id, &proto::Size { cols, rows }));
         }
         let size = [cols.to_le_bytes(), rows.to_le_bytes()].concat();
-        let told = |v: &Viewer| v.resize_notifications && Some((Arc::as_ptr(&v.conn), v.channel)) != leader_key;
+        let told = |v: &Viewer| v.resize_notifications && Some((Arc::as_ptr(&v.conn), v.channel)) != by;
         for v in st.viewers.get_mut(&id).into_iter().flatten().filter(|v| told(v)) {
             v.repaint_pending = true;
             v.conn.repaints.store(true, Ordering::SeqCst);

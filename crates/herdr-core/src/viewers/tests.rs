@@ -168,15 +168,36 @@ fn a_typing_viewer_hears_the_size_another_viewer_sets_but_not_its_own() {
         assert_eq!(out.next_frame().unwrap()[4], wire::DATA);
         assert!(out.next_frame().is_none(), "nothing more for the viewer whose size it is");
     });
-    // Typing at the desk takes the size back; the phone hears that.
+    // The phone leaves: the terminal is back at the desk's size, and the
+    // desk, which didn't do anything, is told so.
+    core.detach(&phone, Some(on_phone));
+    assert_eq!(size_of(id), (169, 40));
+    core.prepare_repaints(&desk);
+    desk.with(|out| {
+        let frame = out.next_frame().unwrap();
+        assert_eq!(frame[4], wire::RESIZE);
+        assert_eq!(&frame[wire::HEADER..], &[169, 0, 40, 0]);
+        assert_eq!(out.next_frame().unwrap()[4], wire::DATA, "a repaint for its own grid again");
+    });
+    // A phone again, then typing at the desk takes the size back; the phone
+    // hears that, the desk doesn't (it set it).
+    let phone = Arc::new(Conn::default());
+    let on_phone = core.attach(&phone, id, request((50, 20))).unwrap();
+    assert_eq!(size_of(id), (50, 20));
+    core.prepare_repaints(&desk);
+    desk.with(|out| while out.next_frame().is_some() {});
+    phone.with(|out| out.resume(on_phone));
     core.viewer_input(&desk, at_desk, b"x", false);
     assert_eq!(size_of(id), (169, 40));
     core.prepare_repaints(&phone);
     phone.with(|out| {
-        let frame = out.next_frame().unwrap();
-        assert_eq!(frame[4], wire::RESIZE);
-        assert_eq!(&frame[wire::HEADER..], &[169, 0, 40, 0]);
-        assert_eq!(out.next_frame().unwrap()[4], wire::DATA);
+        while let Some(frame) = out.next_frame() {
+            if frame[4] == wire::RESIZE && frame[wire::HEADER..] == [169, 0, 40, 0] {
+                assert_eq!(out.next_frame().unwrap()[4], wire::DATA);
+                return;
+            }
+        }
+        panic!("the phone wasn't told the desk's size");
     });
     core.prepare_repaints(&desk);
     desk.with(|out| assert!(out.next_frame().is_none(), "the desk set that size: nothing to tell it"));

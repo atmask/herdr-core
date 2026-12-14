@@ -391,3 +391,25 @@ fn png_decoding_gives_rgba_for_gray_rgb_and_gray_alpha_images() {
     assert_eq!(ga, [9, 9, 9, 128]);
     assert!(decode_png(b"\x89PNG\r\n\x1a\nnope").is_none());
 }
+
+#[test]
+fn a_viewers_cell_size_sizes_images_at_once_and_reports_like_a_resize() {
+    let image = |t: &mut Terminal| {
+        let raw = base64(&[0x80; 20 * 40 * 4]);
+        t.write(format!("\x1b[H\x1b_Ga=T,f=32,s=20,v=40,q=2;{raw}\x1b\\\x1b[6n").as_bytes());
+        t.take_responses()
+    };
+    // Before any resize: the default 10x20 cell makes 20x40 px two rows.
+    let mut t = Terminal::new(80, 24, 0);
+    assert_eq!(image(&mut t), b"\x1b[2;3R");
+    // A viewer's 10x10 cell, without a resize: four rows.
+    t.set_display(None, None, None, Some((10, 10)));
+    assert_eq!(image(&mut t), b"\x1b[4;3R");
+
+    t.write(b"\x1b[?2048h");
+    t.take_responses();
+    t.set_display(None, None, None, Some((8, 16)));
+    assert_eq!(t.take_responses(), b"\x1b[48;24;80;384;640t");
+    t.set_display(None, None, None, Some((8, 16)));
+    assert!(t.take_responses().is_empty(), "the same cell size is no resize");
+}

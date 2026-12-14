@@ -56,6 +56,7 @@ mod ffi {
     pub const DATA_ACTIVE_SCREEN: i32 = 6;
     pub const DATA_SCROLLBAR: i32 = 9;
     pub const DATA_TITLE: i32 = 12;
+    pub const DATA_WIDTH_PX: i32 = 16;
     pub const DATA_COLOR_FOREGROUND_DEFAULT: i32 = 22;
     pub const DATA_COLOR_BACKGROUND_DEFAULT: i32 = 23;
     pub const DATA_COLOR_CURSOR_DEFAULT: i32 = 24;
@@ -497,6 +498,14 @@ impl Terminal {
             set(ffi::OPT_TITLE_CHANGED, on_title_changed as *const c_void);
         }
         let mut term = term;
+        // Pixel geometry from the start, so an image sized in pixels covers
+        // rows (and moves the cursor) before any resize; a snapshot keeps its own.
+        let mut width_px = 0u32;
+        unsafe { ffi::ghostty_terminal_get(raw, ffi::DATA_WIDTH_PX, (&raw mut width_px).cast()) };
+        if width_px == 0 {
+            let (cols, rows) = term.size();
+            term.resize(cols, rows);
+        }
         term.set_display(Some(DEFAULT_FG), Some(DEFAULT_BG), Some(DEFAULT_FG), None);
         term
     }
@@ -653,8 +662,15 @@ impl Terminal {
         if let Some([r, g, b]) = bg {
             self.hooks.dark = (r as u32 * 299 + g as u32 * 587 + b as u32 * 114) / 1000 < 128;
         }
-        if let Some(cell) = cell {
+        // A new cell size is a resize in pixels: images are sized by it, and a
+        // program that asked (mode 2048) is told. Like any resize, it ends
+        // synchronized output.
+        if let Some(cell) = cell
+            && cell != self.hooks.cell
+        {
             self.hooks.cell = cell;
+            let (cols, rows) = self.size();
+            self.resize(cols, rows);
         }
         if changed && self.dec_mode(2031) {
             let mut buf = [0u8; 16];

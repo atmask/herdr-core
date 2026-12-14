@@ -57,6 +57,21 @@ mod ffi {
     pub const DATA_SCROLLBAR: i32 = 9;
     pub const DATA_TITLE: i32 = 12;
     pub const DATA_WIDTH_PX: i32 = 16;
+    pub const DATA_KITTY_GRAPHICS: i32 = 30;
+    pub const KITTY_PLACEMENT_ITERATOR: i32 = 1;
+    pub const PLACEMENT_IMAGE_ID: i32 = 1;
+    pub const PLACEMENT_ID: i32 = 2;
+    pub const PLACEMENT_IS_VIRTUAL: i32 = 3;
+    pub const PLACEMENT_X_OFFSET: i32 = 4;
+    pub const PLACEMENT_Y_OFFSET: i32 = 5;
+    pub const PLACEMENT_COLUMNS: i32 = 10;
+    pub const PLACEMENT_ROWS: i32 = 11;
+    pub const PLACEMENT_Z: i32 = 12;
+    pub const IMAGE_WIDTH: i32 = 3;
+    pub const IMAGE_HEIGHT: i32 = 4;
+    pub const IMAGE_FORMAT: i32 = 5;
+    pub const IMAGE_DATA_PTR: i32 = 7;
+    pub const IMAGE_DATA_LEN: i32 = 8;
     pub const DATA_COLOR_FOREGROUND_DEFAULT: i32 = 22;
     pub const DATA_COLOR_BACKGROUND_DEFAULT: i32 = 23;
     pub const DATA_COLOR_CURSOR_DEFAULT: i32 = 24;
@@ -194,6 +209,23 @@ mod ffi {
     pub const SYS_OPT_DECODE_PNG: i32 = 1;
 
     #[repr(C)]
+    #[derive(Default)]
+    pub struct PlacementRenderInfo {
+        pub size: usize,
+        pub pixel_width: u32,
+        pub pixel_height: u32,
+        pub grid_cols: u32,
+        pub grid_rows: u32,
+        pub viewport_col: i32,
+        pub viewport_row: i32,
+        pub viewport_visible: bool,
+        pub source_x: u32,
+        pub source_y: u32,
+        pub source_width: u32,
+        pub source_height: u32,
+    }
+
+    #[repr(C)]
     pub struct ModeConfig {
         pub mode: u16,
         pub value: bool,
@@ -238,6 +270,19 @@ mod ffi {
         pub fn ghostty_free(alloc: *const c_void, ptr: *mut u8, len: usize);
         pub fn ghostty_alloc(alloc: *const c_void, len: usize) -> *mut u8;
         pub fn ghostty_sys_set(opt: i32, value: *const c_void) -> i32;
+        pub fn ghostty_kitty_graphics_get(g: *mut c_void, data: i32, out: *mut c_void) -> i32;
+        pub fn ghostty_kitty_graphics_image(g: *mut c_void, id: u32) -> *const c_void;
+        pub fn ghostty_kitty_graphics_image_get(image: *const c_void, data: i32, out: *mut c_void) -> i32;
+        pub fn ghostty_kitty_graphics_placement_iterator_new(alloc: *const c_void, out: *mut *mut c_void) -> i32;
+        pub fn ghostty_kitty_graphics_placement_iterator_free(it: *mut c_void);
+        pub fn ghostty_kitty_graphics_placement_next(it: *mut c_void) -> bool;
+        pub fn ghostty_kitty_graphics_placement_get(it: *mut c_void, data: i32, out: *mut c_void) -> i32;
+        pub fn ghostty_kitty_graphics_placement_render_info(
+            it: *mut c_void,
+            image: *const c_void,
+            t: Terminal,
+            out: *mut PlacementRenderInfo,
+        ) -> i32;
         pub fn ghostty_snapshot_encode_alloc(
             t: Terminal,
             alloc: *const c_void,
@@ -404,6 +449,10 @@ extern "C" fn on_device_attributes(_: ffi::Terminal, _: *mut c_void, out: *mut f
     };
     true
 }
+
+/// Image bytes (base64) a repaint carries at most; images past it are left out,
+/// so a repaint stays well inside what a viewer's connection queues.
+const PAINT_IMAGE_BYTES: usize = 2 << 20;
 
 /// Largest PNG side and decoded size libghostty-vt accepts (graphics_image.zig).
 const PNG_MAX_SIDE: u32 = 10_000;
@@ -852,11 +901,93 @@ impl Terminal {
             // Synchronized output belongs to the old viewer and would freeze a new one.
             out.extend(strip(&screen, &[b"\x1b[?2026h", b"\x1b[?47h", b"\x1b[?1047h", b"\x1b[?1049h"]));
         }
+        out.extend(self.paint_images());
         let title = self.title();
         if !title.is_empty() {
             out.extend(format!("\x1b]2;{title}\x1b\\").as_bytes());
         }
         out
+    }
+
+    /// Kitty images on the screen, for a repaint after its text: each image
+    /// (as PNG), then each placement at its cell with explicit columns and rows,
+    /// so a viewer whose cells differ in pixels still covers the same cells.
+    /// Virtual placements (Unicode placeholders) are resent too; their cells are text.
+    fn paint_images(&self) -> Vec<u8> {
+        let mut gfx: *mut c_void = ptr::null_mut();
+        let mut it: *mut c_void = ptr::null_mut();
+        unsafe {
+            if ffi::ghostty_terminal_get(self.raw, ffi::DATA_KITTY_GRAPHICS, (&raw mut gfx).cast()) != ffi::SUCCESS
+                || gfx.is_null()
+                || ffi::ghostty_kitty_graphics_placement_iterator_new(ptr::null(), &mut it) != ffi::SUCCESS
+            {
+                return Vec::new();
+            }
+            if ffi::ghostty_kitty_graphics_get(gfx, ffi::KITTY_PLACEMENT_ITERATOR, (&raw mut it).cast()) != ffi::SUCCESS
+            {
+                ffi::ghostty_kitty_graphics_placement_iterator_free(it);
+                return Vec::new();
+            }
+        }
+        let mut sent: Vec<(u32, bool)> = Vec::new();
+        let (mut images, mut placements) = (Vec::new(), Vec::new());
+        while unsafe { ffi::ghostty_kitty_graphics_placement_next(it) } {
+            let get = |data, out: *mut c_void| unsafe { ffi::ghostty_kitty_graphics_placement_get(it, data, out) };
+            let (mut id, mut pid, mut virt, mut z) = (0u32, 0u32, false, 0i32);
+            let (mut cols, mut rws, mut xo, mut yo) = (0u32, 0u32, 0u32, 0u32);
+            get(ffi::PLACEMENT_IMAGE_ID, (&raw mut id).cast());
+            get(ffi::PLACEMENT_ID, (&raw mut pid).cast());
+            get(ffi::PLACEMENT_IS_VIRTUAL, (&raw mut virt).cast());
+            get(ffi::PLACEMENT_Z, (&raw mut z).cast());
+            let image = unsafe { ffi::ghostty_kitty_graphics_image(gfx, id) };
+            if image.is_null() {
+                continue;
+            }
+            let place = if virt {
+                get(ffi::PLACEMENT_COLUMNS, (&raw mut cols).cast());
+                get(ffi::PLACEMENT_ROWS, (&raw mut rws).cast());
+                format!("\x1b_Ga=p,U=1,i={id},p={pid},c={cols},r={rws},q=2\x1b\\")
+            } else {
+                let mut info =
+                    ffi::PlacementRenderInfo { size: size_of::<ffi::PlacementRenderInfo>(), ..Default::default() };
+                let rc = unsafe { ffi::ghostty_kitty_graphics_placement_render_info(it, image, self.raw, &mut info) };
+                if rc != ffi::SUCCESS || !info.viewport_visible || info.grid_cols == 0 || info.grid_rows == 0 {
+                    continue;
+                }
+                get(ffi::PLACEMENT_X_OFFSET, (&raw mut xo).cast());
+                get(ffi::PLACEMENT_Y_OFFSET, (&raw mut yo).cast());
+                let (mut row, mut rws, mut sy, mut sh) =
+                    (info.viewport_row, info.grid_rows, info.source_y, info.source_height);
+                // Scrolled partly off the top: place what's left at the top row,
+                // its source cut by the rows gone.
+                if row < 0 {
+                    let gone = row.unsigned_abs().min(rws - 1);
+                    let cut = (sh as u64 * gone as u64 / rws as u64) as u32;
+                    (row, rws, sy, sh, yo) = (0, rws - gone, sy + cut, sh - cut, 0);
+                }
+                let (x, w, c) = (info.source_x, info.source_width, info.grid_cols);
+                format!(
+                    "\x1b7\x1b[?6l\x1b[{};{}H\x1b_Ga=p,i={id},p={pid},x={x},y={sy},w={w},h={sh},c={c},r={rws},\
+X={xo},Y={yo},z={z},C=1,q=2\x1b\\\x1b8",
+                    row + 1,
+                    info.viewport_col.max(0) + 1
+                )
+            };
+            if !sent.iter().any(|(s, _)| *s == id) {
+                let png = unsafe { image_png(image) };
+                let fits = png.as_ref().is_some_and(|p| images.len() + p.len() * 4 / 3 <= PAINT_IMAGE_BYTES);
+                if let Some(png) = png.filter(|_| fits) {
+                    transmit(&mut images, id, &png);
+                }
+                sent.push((id, fits));
+            }
+            if sent.iter().any(|&(s, fits)| s == id && fits) {
+                placements.push(place);
+            }
+        }
+        unsafe { ffi::ghostty_kitty_graphics_placement_iterator_free(it) };
+        images.extend(placements.concat().as_bytes());
+        images
     }
 
     /// The active screen and its scrollback with their colors, but no modes,
@@ -905,6 +1036,67 @@ impl Drop for Terminal {
     fn drop(&mut self) {
         unsafe { ffi::ghostty_terminal_free(self.raw) }
     }
+}
+
+/// A stored image's pixels (RGB, RGBA, gray or gray with alpha) as a PNG.
+///
+/// # Safety
+/// `image` is a live image handle from this terminal's Kitty graphics storage.
+unsafe fn image_png(image: *const c_void) -> Option<Vec<u8>> {
+    let (mut w, mut h, mut format, mut data, mut len) = (0u32, 0u32, 0i32, ptr::null::<u8>(), 0usize);
+    let get = |kind, out: *mut c_void| unsafe { ffi::ghostty_kitty_graphics_image_get(image, kind, out) };
+    if get(ffi::IMAGE_WIDTH, (&raw mut w).cast()) != ffi::SUCCESS
+        || get(ffi::IMAGE_HEIGHT, (&raw mut h).cast()) != ffi::SUCCESS
+        || get(ffi::IMAGE_FORMAT, (&raw mut format).cast()) != ffi::SUCCESS
+        || get(ffi::IMAGE_DATA_PTR, (&raw mut data).cast()) != ffi::SUCCESS
+        || get(ffi::IMAGE_DATA_LEN, (&raw mut len).cast()) != ffi::SUCCESS
+        || data.is_null()
+    {
+        return None;
+    }
+    let color = match format {
+        0 => png::ColorType::Rgb,
+        1 => png::ColorType::Rgba,
+        3 => png::ColorType::GrayscaleAlpha,
+        4 => png::ColorType::Grayscale,
+        _ => return None,
+    };
+    let pixels = unsafe { std::slice::from_raw_parts(data, len) };
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, w, h);
+    encoder.set_color(color);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    encoder.write_header().ok()?.write_image_data(pixels).ok()?;
+    Some(out)
+}
+
+/// Transmits a PNG as image `id` in chunks, quietly (no answer).
+fn transmit(out: &mut Vec<u8>, id: u32, png: &[u8]) {
+    let data = base64(png);
+    let chunks: Vec<&[u8]> = data.as_bytes().chunks(4096).collect();
+    for (i, chunk) in chunks.iter().enumerate() {
+        let more = u8::from(i + 1 < chunks.len());
+        if i == 0 {
+            out.extend(format!("\x1b_Ga=t,f=100,i={id},q=2,m={more};").as_bytes());
+        } else {
+            out.extend(format!("\x1b_Gm={more};").as_bytes());
+        }
+        out.extend(*chunk);
+        out.extend(b"\x1b\\");
+    }
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, &b)| n | (b as u32) << (16 - 8 * i));
+        for i in 0..4 {
+            out.push(if i <= chunk.len() { ABC[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
 }
 
 fn strip(haystack: &[u8], needles: &[&[u8]]) -> Vec<u8> {

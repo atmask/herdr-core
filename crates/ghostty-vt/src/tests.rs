@@ -336,18 +336,6 @@ fn a_replay_of_a_full_screen_program_keeps_what_it_hid_then_its_last_frame() {
     );
 }
 
-fn base64(bytes: &[u8]) -> String {
-    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let n = chunk.iter().enumerate().fold(0u32, |n, (i, &b)| n | (b as u32) << (16 - 8 * i));
-        for i in 0..4 {
-            out.push(if i <= chunk.len() { ABC[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
-        }
-    }
-    out
-}
-
 fn png(width: u32, height: u32, color: png::ColorType, pixels: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut encoder = png::Encoder::new(&mut out, width, height);
@@ -412,4 +400,61 @@ fn a_viewers_cell_size_sizes_images_at_once_and_reports_like_a_resize() {
     assert_eq!(t.take_responses(), b"\x1b[48;24;80;384;640t");
     t.set_display(None, None, None, Some((8, 16)));
     assert!(t.take_responses().is_empty(), "the same cell size is no resize");
+}
+
+fn contains(haystack: &[u8], needle: &str) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle.as_bytes())
+}
+
+#[test]
+fn a_repaint_carries_the_images_on_screen_and_places_them_where_they_were() {
+    let image = png(20, 40, png::ColorType::Rgba, &[0x80; 20 * 40 * 4]);
+    let mut t = Terminal::new(40, 10, 1 << 20);
+    t.write(b"before\r\n");
+    t.write(format!("\x1b[3;5H\x1b_Ga=T,f=100,i=7,p=2,z=-1,q=2;{}\x1b\\after", base64(&image)).as_bytes());
+    // Stored but never placed: not sent.
+    t.write(format!("\x1b_Ga=t,f=100,i=8,q=2;{}\x1b\\", base64(&image)).as_bytes());
+    let paint = t.paint(0);
+    assert!(contains(&paint, "\x1b_Ga=t,f=100,i=7,q=2,m=0;"), "the image");
+    assert!(!contains(&paint, "i=8"), "an image with no placement");
+    assert!(contains(
+        &paint,
+        "\x1b7\x1b[?6l\x1b[3;5H\x1b_Ga=p,i=7,p=2,x=0,y=0,w=20,h=40,c=2,r=2,X=0,Y=0,z=-1,C=1,q=2\x1b\\\x1b8"
+    ));
+
+    // A viewer with other cells shows it on the same cells, its text and cursor as they were.
+    let mut fresh = Terminal::new(40, 10, 0);
+    fresh.set_display(None, None, None, Some((7, 15)));
+    fresh.write(&paint);
+    assert_eq!(fresh.paint_images(), t.paint_images());
+    assert_eq!(fresh.screen_rows(), t.screen_rows());
+    fresh.write(b"\x1b[6n");
+    t.write(b"\x1b[6n");
+    assert_eq!(fresh.take_responses(), t.take_responses());
+    assert_eq!(fresh.take_responses(), b"");
+
+    // Scrolled one row off the top: the rest at the top row, its source cut.
+    t.write(b"\x1b[10;1H\r\n\r\n\r\n");
+    assert!(contains(&t.paint(0), "\x1b[1;5H\x1b_Ga=p,i=7,p=2,x=0,y=20,w=20,h=20,c=2,r=1,X=0,Y=0,z=-1"));
+    t.write(b"\r\n");
+    assert!(!contains(&t.paint(0), "a=p"), "gone off the top");
+}
+
+#[test]
+fn a_repaint_leaves_out_images_past_its_budget() {
+    let mut seed = 1u32;
+    let noise: Vec<u8> = (0..900 * 900 * 4)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 24) as u8
+        })
+        .collect();
+    let mut t = Terminal::new(80, 24, 0);
+    let small = png(20, 40, png::ColorType::Rgba, &[0x80; 20 * 40 * 4]);
+    t.write(format!("\x1b_Ga=T,f=32,s=900,v=900,i=1,q=2;{}\x1b\\", base64(&noise)).as_bytes());
+    t.write(format!("\x1b_Ga=T,f=100,i=2,q=2;{}\x1b\\", base64(&small)).as_bytes());
+    let paint = t.paint(0);
+    assert!(paint.len() < PAINT_IMAGE_BYTES, "{}", paint.len());
+    assert!(!contains(&paint, "i=1,"), "too large to repaint");
+    assert!(contains(&paint, "a=p,i=2,"), "the small one still goes");
 }

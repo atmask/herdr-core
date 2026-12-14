@@ -335,3 +335,59 @@ fn a_replay_of_a_full_screen_program_keeps_what_it_hid_then_its_last_frame() {
         "{text:?}"
     );
 }
+
+fn base64(bytes: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, &b)| n | (b as u32) << (16 - 8 * i));
+        for i in 0..4 {
+            out.push(if i <= chunk.len() { ABC[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+
+fn png(width: u32, height: u32, color: png::ColorType, pixels: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, width, height);
+    encoder.set_color(color);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.write_header().unwrap().write_image_data(pixels).unwrap();
+    out
+}
+
+#[test]
+fn a_png_image_moves_the_cursor_as_a_viewer_that_shows_it() {
+    // 20x40 px is 2x2 cells of 10x20. Pixel geometry is set by a resize.
+    let image = png(20, 40, png::ColorType::Rgba, &[0x80; 20 * 40 * 4]);
+    let mut t = Terminal::new(80, 24, 0);
+    t.resize(80, 24);
+    t.write(format!("\x1b[3;5H\x1b_Ga=T,f=100,i=7,q=2;{}\x1b\\\x1b[6n", base64(&image)).as_bytes());
+    // Down to the image's last row, right past its last column (Kitty's C=0).
+    assert_eq!(t.take_responses(), b"\x1b[4;7R");
+
+    // The same as the raw RGBA image, which never needed a decoder.
+    let mut rgba = Terminal::new(80, 24, 0);
+    rgba.resize(80, 24);
+    let raw = base64(&[0x80; 20 * 40 * 4]);
+    rgba.write(format!("\x1b[3;5H\x1b_Ga=T,f=32,s=20,v=40,i=7,q=2;{raw}\x1b\\\x1b[6n").as_bytes());
+    assert_eq!(rgba.take_responses(), b"\x1b[4;7R");
+
+    // Answered like a viewer: the image is stored.
+    t.write(format!("\x1b_Ga=T,f=100,i=8;{}\x1b\\", base64(&image)).as_bytes());
+    assert_eq!(t.take_responses(), b"\x1b_Gi=8;OK\x1b\\");
+    t.write(b"\x1b_Ga=T,f=100,i=9;bm90IGEgcG5n\x1b\\");
+    assert!(t.take_responses().starts_with(b"\x1b_Gi=9;E"), "not a PNG");
+}
+
+#[test]
+fn png_decoding_gives_rgba_for_gray_rgb_and_gray_alpha_images() {
+    let (w, h, gray) = decode_png(&png(2, 1, png::ColorType::Grayscale, &[0, 255])).unwrap();
+    assert_eq!((w, h, gray), (2, 1, vec![0, 0, 0, 255, 255, 255, 255, 255]));
+    let (_, _, rgb) = decode_png(&png(1, 1, png::ColorType::Rgb, &[1, 2, 3])).unwrap();
+    assert_eq!(rgb, [1, 2, 3, 255]);
+    let (_, _, ga) = decode_png(&png(1, 1, png::ColorType::GrayscaleAlpha, &[9, 128])).unwrap();
+    assert_eq!(ga, [9, 9, 9, 128]);
+    assert!(decode_png(b"\x89PNG\r\n\x1a\nnope").is_none());
+}

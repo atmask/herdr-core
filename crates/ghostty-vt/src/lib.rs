@@ -183,6 +183,16 @@ mod ffi {
     }
 
     #[repr(C)]
+    pub struct SysImage {
+        pub width: u32,
+        pub height: u32,
+        pub data: *mut u8,
+        pub data_len: usize,
+    }
+
+    pub const SYS_OPT_DECODE_PNG: i32 = 1;
+
+    #[repr(C)]
     pub struct ModeConfig {
         pub mode: u16,
         pub value: bool,
@@ -225,6 +235,8 @@ mod ffi {
         ) -> i32;
         pub fn ghostty_formatter_free(f: Formatter);
         pub fn ghostty_free(alloc: *const c_void, ptr: *mut u8, len: usize);
+        pub fn ghostty_alloc(alloc: *const c_void, len: usize) -> *mut u8;
+        pub fn ghostty_sys_set(opt: i32, value: *const c_void) -> i32;
         pub fn ghostty_snapshot_encode_alloc(
             t: Terminal,
             alloc: *const c_void,
@@ -392,6 +404,57 @@ extern "C" fn on_device_attributes(_: ffi::Terminal, _: *mut c_void, out: *mut f
     true
 }
 
+/// Largest PNG side and decoded size libghostty-vt accepts (graphics_image.zig).
+const PNG_MAX_SIDE: u32 = 10_000;
+const PNG_MAX_BYTES: usize = 400 * 1024 * 1024;
+
+/// Decodes a Kitty graphics PNG (`f=100`) to RGBA into a buffer from
+/// libghostty's `alloc`, which then owns it. Viewers decode PNGs, so without
+/// this the screen rejected images they show and its cursor fell behind theirs.
+extern "C" fn on_decode_png(
+    _: *mut c_void,
+    alloc: *const c_void,
+    data: *const u8,
+    len: usize,
+    out: *mut ffi::SysImage,
+) -> bool {
+    let png = unsafe { std::slice::from_raw_parts(data, len) };
+    // A panic must not unwind into libghostty.
+    let Ok(Some(rgba)) = std::panic::catch_unwind(|| decode_png(png)) else { return false };
+    let (width, height, pixels) = rgba;
+    let buf = unsafe { ffi::ghostty_alloc(alloc, pixels.len()) };
+    if buf.is_null() {
+        return false;
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(pixels.as_ptr(), buf, pixels.len());
+        *out = ffi::SysImage { width, height, data: buf, data_len: pixels.len() };
+    }
+    true
+}
+
+/// A PNG as 8-bit RGBA, or `None` if it doesn't decode or is too large.
+fn decode_png(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    use png::{ColorType, Transformations};
+    let mut decoder = png::Decoder::new_with_limits(std::io::Cursor::new(png), png::Limits { bytes: PNG_MAX_BYTES });
+    // Palettes, low bit depths and tRNS expand; 16-bit strips to 8; alpha is added.
+    decoder.set_transformations(Transformations::EXPAND | Transformations::STRIP_16 | Transformations::ALPHA);
+    let mut reader = decoder.read_info().ok()?;
+    let (width, height) = (reader.info().width, reader.info().height);
+    if width > PNG_MAX_SIDE || height > PNG_MAX_SIDE {
+        return None;
+    }
+    let mut buf = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    buf.truncate(info.buffer_size());
+    let rgba = match info.color_type {
+        ColorType::Rgba => buf,
+        ColorType::GrayscaleAlpha => buf.as_chunks::<2>().0.iter().flat_map(|&[g, a]| [g, g, g, a]).collect(),
+        _ => return None,
+    };
+    (rgba.len() == width as usize * height as usize * 4).then_some((width, height, rgba))
+}
+
 impl Terminal {
     pub fn new(cols: u16, rows: u16, scrollback_bytes: usize) -> Terminal {
         let mut raw = ptr::null_mut();
@@ -401,6 +464,11 @@ impl Terminal {
     }
 
     fn wrap(raw: ffi::Terminal, scrollback_bytes: usize) -> Terminal {
+        // Process-wide in libghostty, and nothing else in herdr-core sets it.
+        static DECODE_PNG: std::sync::Once = std::sync::Once::new();
+        DECODE_PNG.call_once(|| unsafe {
+            ffi::ghostty_sys_set(ffi::SYS_OPT_DECODE_PNG, on_decode_png as *const c_void);
+        });
         let hooks = Box::new(Hooks {
             responses: Vec::new(),
             statuses: Vec::new(),

@@ -232,3 +232,62 @@ fn a_writer_with_no_repaint_waiting_does_not_wait_for_the_state_lock() {
     drop(core);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn an_attach_with_more_history_than_a_stream_queues_sends_what_fits() {
+    let root = crate::test_tmp().join(format!("hc-history-{}", crate::platform::random_hex()));
+    let paths = crate::paths::Paths {
+        socket: root.join("core.sock"),
+        holder_socket: root.join("holder.sock"),
+        state: root.clone(),
+        config: root.join("config.toml"),
+    };
+    paths.create_dirs().unwrap();
+    let core = Core::start(paths, crate::api::CoreInfo { id: "test".into(), name: "test".into() }).unwrap();
+    let id = {
+        let mut st = core.lock();
+        let id = st
+            .reg
+            .create(
+                crate::terminals::NewTerminal { argv: vec!["sh".into()], cols: 120, rows: 24, ..Default::default() },
+                0,
+            )
+            .unwrap();
+        let mut screen = ghostty_vt::Terminal::new(120, 24, 64 << 20);
+        // Styled history, many times what a stream queues once painted.
+        for i in 0..50_000 {
+            let words: String = (0..12).map(|k| format!("\x1b[1;3{}m{k:02}w\x1b[0m ", (i + k) % 8)).collect();
+            screen.write(format!("line {i:05} {words}\r\n").as_bytes());
+        }
+        screen.write(b"the prompt");
+        st.screens.insert(id, screen);
+        id
+    };
+    let viewer = Arc::new(Conn::default());
+    let request = AttachRequest {
+        observe: false,
+        resize_notifications: false,
+        history: 100_000,
+        size: (120, 24),
+        display: Display::default(),
+        resumed: false,
+    };
+    let channel = core.attach(&viewer, id, request).unwrap();
+    let mut shown = ghostty_vt::Terminal::new(120, 24, 64 << 20);
+    viewer.with(|out| {
+        let queued = out.queued(channel);
+        assert!(queued > wire::MAX_PENDING / 2 && queued <= wire::MAX_PENDING, "{queued}");
+        out.resume(channel);
+        out.credit(channel, usize::MAX / 2);
+        while let Some(frame) = out.next_frame() {
+            if frame[4] == wire::DATA {
+                shown.write(&frame[wire::HEADER..]);
+            }
+        }
+    });
+    let text = shown.plain_text();
+    assert!(text.contains("line 49999") && text.ends_with("the prompt"), "the screen");
+    assert!(text.contains("line 49000") && !text.contains("line 00000"), "the latest history that fits");
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}

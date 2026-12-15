@@ -97,7 +97,7 @@ impl Core {
         if !req.observe {
             self.apply_size(&mut st, id, Some((Arc::as_ptr(conn), channel)));
         }
-        let paint = first_paint(&st, id, req.history);
+        let paint = fitting_paint(&st, id, req.history);
         st.viewers.get_mut(&id).unwrap().last_mut().unwrap().repaint_pending = false;
         conn.with(|out| {
             out.open_paused(channel);
@@ -508,6 +508,23 @@ pub(crate) fn first_paint(st: &State, id: u32, history: usize) -> Vec<u8> {
         paint.extend(continuation);
     }
     paint
+}
+
+/// `first_paint` with as much of `history` as fits in what a connection
+/// queues for a stream: a larger paint would be dropped whole, leaving the
+/// viewer blank until the program next draws.
+fn fitting_paint(st: &State, id: u32, history: usize) -> Vec<u8> {
+    let budget = crate::wire::MAX_PENDING;
+    let mut history = history.min(st.screens[&id].history_rows() as usize);
+    loop {
+        let paint = first_paint(st, id, history);
+        if paint.len() <= budget || history == 0 {
+            return paint;
+        }
+        // Lines differ in size: scale by what fits, with room to spare, then keep shrinking.
+        let scaled = (history as u128 * (budget as u128 * 9 / 10) / paint.len() as u128) as usize;
+        history = if scaled < history { scaled } else { history / 2 };
+    }
 }
 
 fn paint_state(st: &State, id: u32, screen: Vec<u8>) -> Vec<u8> {

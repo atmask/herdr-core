@@ -25,7 +25,7 @@ pub struct Config {
     pub draft_wait: Option<Duration>,
     /// Size of a terminal nobody is typing in, `COLSxROWS` (default 200x120).
     pub headless: Option<String>,
-    /// Scrollback kept per live terminal, in MB (default 5).
+    /// Scrollback kept per live terminal, in MB (default 5). `HC_HISTORY_MB` wins.
     pub history_mb: Option<f64>,
     /// After a kept program is lost, show its last saved screen above its replacement (default off).
     pub restore_screen: Option<bool>,
@@ -71,8 +71,14 @@ impl Config {
     }
 
     pub fn history_bytes(&self) -> usize {
-        (self.history_mb.unwrap_or(5.0).max(0.0) * 1024.0 * 1024.0) as usize
+        let env = std::env::var("HC_HISTORY_MB").ok().and_then(|v| v.trim().parse::<f64>().ok());
+        history_bytes(env.or(self.history_mb))
     }
+}
+
+/// Scrollback in bytes for a size in MB; 5 MB unless given, never below 0.
+fn history_bytes(mb: Option<f64>) -> usize {
+    (mb.filter(|mb| mb.is_finite()).unwrap_or(5.0).max(0.0) * 1024.0 * 1024.0) as usize
 }
 
 fn invalid(message: String) -> RpcError {
@@ -127,6 +133,14 @@ mod tests {
 
     fn key(spec: &str) -> Result<DetachKey, RpcError> {
         Config { detach_key: Some(spec.into()), ..Default::default() }.detach_key()
+    }
+
+    #[test]
+    fn history_is_5_mb_unless_given_and_never_negative_or_nonfinite() {
+        assert_eq!(history_bytes(None), 5 * 1024 * 1024);
+        assert_eq!(history_bytes(Some(64.0)), 64 * 1024 * 1024);
+        assert_eq!(history_bytes(Some(-1.0)), 0);
+        assert_eq!(history_bytes(Some(f64::NAN)), 5 * 1024 * 1024);
     }
 
     #[test]
